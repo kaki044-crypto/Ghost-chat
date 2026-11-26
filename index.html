@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>GhostChat — messages vanish in 10s</title>
+<style>
+  :root { --bg:#0d0f14; --panel:#161a22; --line:#262c38; --text:#e8ebf1; --dim:#8a93a6; --accent:#7c5cff; }
+  * { box-sizing:border-box; margin:0; }
+  html,body { height:100%; }
+  body { background:var(--bg); color:var(--text); font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+         display:flex; flex-direction:column; height:100dvh; }
+  header { display:flex; align-items:center; gap:10px; padding:12px 16px; border-bottom:1px solid var(--line); background:var(--panel); }
+  .logo { font-weight:700; }
+  .logo span { color:var(--accent); }
+  .pill { font-size:12px; color:var(--dim); border:1px solid var(--line); border-radius:999px; padding:3px 10px; white-space:nowrap; }
+  .dot { display:inline-block; width:7px; height:7px; border-radius:50%; background:#3ddc84; margin-right:5px; vertical-align:middle; }
+  .dot.off { background:#ff5c5c; }
+  .spacer { flex:1; }
+  #me { font-size:13px; color:var(--dim); text-align:right; }
+  main { flex:1; overflow-y:auto; padding:16px; display:flex; flex-direction:column; gap:8px; }
+  .empty { margin:auto; text-align:center; color:var(--dim); max-width:300px; }
+  .empty .big { font-size:40px; margin-bottom:8px; }
+  .msg { max-width:min(78%,560px); background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:8px 12px 10px;
+         position:relative; overflow:hidden; animation:pop .18s ease-out; transition:opacity .4s, transform .4s; align-self:flex-start; }
+  .msg.mine { align-self:flex-end; background:#221c3d; border-color:#3a2f6b; }
+  .msg .who { font-size:12px; font-weight:600; margin-bottom:2px; padding-right:28px; }
+  .msg .txt { white-space:pre-wrap; overflow-wrap:anywhere; }
+  .msg .bar { position:absolute; left:0; bottom:0; height:3px; width:100%; background:var(--accent); transform-origin:left; animation:shrink linear forwards; }
+  .msg .secs { position:absolute; top:7px; right:10px; font-size:11px; color:var(--dim); font-variant-numeric:tabular-nums; }
+  .msg.fade { opacity:0; transform:scale(.96); }
+  .sys { align-self:center; font-size:12px; color:var(--dim); transition:opacity .4s; text-align:center; }
+  .sys.boom { color:#ff8a8a; font-size:13px; }
+  .sys.fade { opacity:0; }
+  main.destroyed .msg { animation:boom .5s ease-in forwards; }
+  @keyframes shrink { from { transform:scaleX(1) } to { transform:scaleX(0) } }
+  @keyframes pop { from { opacity:0; transform:translateY(6px) } }
+  @keyframes boom { to { opacity:0; transform:scale(.6) rotate(-4deg); filter:blur(4px); } }
+  form { display:flex; gap:8px; padding:12px 12px calc(12px + env(safe-area-inset-bottom)); border-top:1px solid var(--line); background:var(--panel); }
+  input { flex:1; min-width:0; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:12px; padding:12px 14px; font-size:16px; outline:none; }
+  input:focus { border-color:var(--accent); }
+  button { background:var(--accent); color:#fff; border:0; border-radius:12px; padding:0 18px; font-size:15px; font-weight:600; cursor:pointer; }
+  button:disabled { opacity:.4; cursor:default; }
+  #toast { position:fixed; left:50%; bottom:90px; transform:translateX(-50%); background:#ff5c5c; color:#fff; padding:6px 14px; border-radius:999px; font-size:13px; opacity:0; transition:opacity .3s; pointer-events:none; }
+  #toast.show { opacity:1; }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">👻 Ghost<span>Chat</span></div>
+  <div class="pill"><span class="dot off" id="dot"></span><span id="online">connecting…</span></div>
+  <div class="spacer"></div>
+  <div id="me">You are<br><b id="myname">…</b></div>
+</header>
+
+<main id="feed">
+  <div class="empty" id="empty">
+    <div class="big">👻</div>
+    <div>Public, anonymous chat. No login.<br>Messages vanish after <b>10 seconds</b>.<br>If <b>anyone</b> leaves, the whole chat is destroyed.</div>
+  </div>
+</main>
+
+<form id="form" autocomplete="off">
+  <input id="input" maxlength="500" placeholder="Say something… it vanishes in 10s" disabled>
+  <button id="send" disabled>Send</button>
+</form>
+<div id="toast"></div>
+
+<script src="https://unpkg.com/mqtt@5.16.1/dist/mqtt.min.js"></script>
+<script>
+(() => {
+  // ---- Settings ----------------------------------------------------------
+  // Free public relays (no account). Nothing is stored on them: messages are
+  // passed straight through to whoever is online and then gone.
+  const BROKERS = ["wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:8884/mqtt"];
+  const ROOM = "ghostchat-public-room-7f3k";      // change this to get your own private room
+  const T_MSG = ROOM + "/msg", T_PRES = ROOM + "/presence";
+  const LIFE = 10000, HEARTBEAT = 5000, GONE_AFTER = 16000, MAX_LEN = 500;
+
+  // ---- Random identity, new on every visit, never saved ------------------
+  const ADJ = ["Silent","Cosmic","Sneaky","Fuzzy","Electric","Mystic","Lazy","Brave","Hidden","Frosty","Neon","Swift","Sleepy","Wild","Lucky","Shadow","Bouncy","Spicy","Velvet","Turbo"];
+  const ANI = ["Panda","Fox","Tiger","Owl","Koala","Falcon","Otter","Wolf","Penguin","Gecko","Lynx","Raven","Dolphin","Yak","Llama","Moth","Cobra","Hippo","Parrot","Bison"];
+  const pick = a => a[Math.floor(Math.random() * a.length)];
+  const rid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+  const me = { id: rid(), name: `${pick(ADJ)} ${pick(ANI)} ${10 + Math.floor(Math.random() * 90)}`, hue: Math.floor(Math.random() * 360) };
+
+  // ---- UI helpers ----------------------------------------------------------
+  const $ = id => document.getElementById(id);
+  const feed = $("feed"), empty = $("empty"), input = $("input"), sendBtn = $("send");
+  $("myname").textContent = me.name; $("myname").style.color = `hsl(${me.hue} 75% 65%)`;
+  const toast = t => { $("toast").textContent = t; $("toast").classList.add("show"); setTimeout(() => $("toast").classList.remove("show"), 1800); };
+  const updateEmpty = () => { empty.style.display = feed.querySelector(".msg,.sys") ? "none" : ""; };
+  const scrollDown = () => { feed.scrollTop = feed.scrollHeight; };
+  const fadeOut = (el, ms = 400) => { el.classList.add("fade"); setTimeout(() => { el.remove(); updateEmpty(); }, ms); };
+  const clean = (s, n) => (typeof s === "string" ? s : "").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, n);
+
+  function addSystem(text, cls = "", life = 4000) {
+    const el = document.createElement("div");
+    el.className = "sys " + cls; el.textContent = text;
+    feed.appendChild(el); updateEmpty(); scrollDown();
+    setTimeout(() => fadeOut(el), life);
+  }
+
+  const timers = new Set();
+  function addChat(m, mine) {
+    const el = document.createElement("div");
+    el.className = "msg" + (mine ? " mine" : "");
+    const who = document.createElement("div"); who.className = "who"; who.textContent = m.name; who.style.color = `hsl(${m.hue} 75% 65%)`;
+    const txt = document.createElement("div"); txt.className = "txt"; txt.textContent = m.text;
+    const secs = document.createElement("div"); secs.className = "secs";
+    const bar = document.createElement("div"); bar.className = "bar"; bar.style.animationDuration = LIFE + "ms";
+    el.append(who, txt, secs, bar);
+    feed.appendChild(el); updateEmpty(); scrollDown();
+    const end = Date.now() + LIFE;
+    const iv = setInterval(() => {
+      const s = Math.ceil((end - Date.now()) / 1000);
+      if (s <= 0) { clearInterval(iv); timers.delete(iv); fadeOut(el); } else secs.textContent = s + "s";
+    }, 250);
+    timers.add(iv); secs.textContent = "10s";
+  }
+
+  // Someone left -> wipe every message on this screen.
+  function destroyChat(who) {
+    timers.forEach(clearInterval); timers.clear();
+    const msgs = feed.querySelectorAll(".msg, .sys");
+    if (msgs.length) {
+      feed.classList.add("destroyed");
+      setTimeout(() => { msgs.forEach(el => el.remove()); feed.classList.remove("destroyed"); addSystem(`💥 ${who} left — chat destroyed`, "boom", 5000); }, 500);
+    } else addSystem(`💥 ${who} left — chat destroyed`, "boom", 5000);
+  }
+
+  // ---- Who is online ---------------------------------------------------------
+  const peers = new Map(); // id -> {name, seen}
+  const renderOnline = () => { $("online").textContent = (peers.size + 1) + " online"; };
+  function peerLeft(id) {
+    const p = peers.get(id); if (!p) return;
+    peers.delete(id); renderOnline(); destroyChat(p.name);
+  }
+  setInterval(() => { const now = Date.now(); for (const [id, p] of peers) if (now - p.seen > GONE_AFTER) peerLeft(id); }, 2000);
+
+  // ---- Connection --------------------------------------------------------------
+  let client, connected = false, brokerIdx = 0, everConnected = false;
+  const pres = t => JSON.stringify({ t, id: me.id, name: me.name, hue: me.hue });
+  const setConnected = on => {
+    connected = on; $("dot").classList.toggle("off", !on);
+    input.disabled = sendBtn.disabled = !on;
+    if (on) renderOnline(); else $("online").textContent = "connecting…";
+  };
+
+  function connect() {
+    if (typeof mqtt === "undefined") { $("online").textContent = "can't load chat"; return; }
+    client = mqtt.connect(BROKERS[brokerIdx], {
+      clientId: "gc_" + me.id, clean: true, keepalive: 10, reconnectPeriod: 2000, connectTimeout: 8000,
+      // If this tab dies without saying goodbye, the relay announces it for us.
+      will: { topic: T_PRES, payload: pres("bye"), qos: 0, retain: false },
+    });
+    client.on("connect", () => {
+      everConnected = true; setConnected(true);
+      client.subscribe([T_MSG, T_PRES], { qos: 0 });
+      client.publish(T_PRES, pres("hi"));
+      input.focus();
+    });
+    client.on("close", () => setConnected(false));
+    client.on("offline", () => {
+      // First relay unreachable? Try the next one.
+      if (!everConnected && BROKERS.length > 1) { client.end(true); brokerIdx = (brokerIdx + 1) % BROKERS.length; connect(); }
+    });
+    client.on("message", (topic, buf) => {
+      if (buf.length > 2048) return;
+      let m; try { m = JSON.parse(buf.toString()); } catch { return; }
+      if (!m || typeof m.id !== "string" || m.id.length > 40) return;
+      const name = clean(m.name, 30) || "Someone";
+      const hue = Number.isInteger(m.hue) && m.hue >= 0 && m.hue < 360 ? m.hue : 0;
+      const mine = m.id === me.id;
+
+      if (topic === T_PRES) {
+        if (mine) return;
+        if (m.t === "bye") return peerLeft(m.id);
+        const isNew = !peers.has(m.id);
+        peers.set(m.id, { name, seen: Date.now() });
+        if (isNew) {
+          renderOnline();
+          if (m.t === "hi") { addSystem(`${name} joined`); client.publish(T_PRES, pres("hb")); } // say hi back so they count us
+        }
+      } else if (topic === T_MSG) {
+        const text = clean(m.text, MAX_LEN).replace(/ {2,}/g, " ");
+        if (!text) return;
+        if (!mine && peers.has(m.id)) peers.get(m.id).seen = Date.now();
+        addChat({ name, hue, text }, mine);
+      }
+    });
+  }
+
+  setInterval(() => { if (connected) client.publish(T_PRES, pres("hb")); }, HEARTBEAT);
+
+  // Closing / leaving the page: tell everyone, which destroys the chat for all.
+  let gone = false;
+  function leave() {
+    if (gone || !client) return; gone = true;
+    try { client.publish(T_PRES, pres("bye")); client.end(false); } catch {}
+  }
+  addEventListener("pagehide", leave);
+  addEventListener("beforeunload", leave);
+
+  // ---- Sending ------------------------------------------------------------------
+  let recent = [];
+  $("form").addEventListener("submit", e => {
+    e.preventDefault();
+    const text = clean(input.value, MAX_LEN);
+    if (!text || !connected) return;
+    const now = Date.now();
+    recent = recent.filter(t => now - t < 5000);
+    if (recent.length >= 5) return toast("Slow down a little 🙂");
+    recent.push(now);
+    client.publish(T_MSG, JSON.stringify({ id: me.id, name: me.name, hue: me.hue, text }));
+    input.value = "";
+  });
+
+  connect();
+})();
+</script>
+</body>
+</html>
